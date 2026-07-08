@@ -1,0 +1,16 @@
+services:
+  mail-mcp:
+    build: .
+    image: mail-mcp:latest
+    container_name: mail-mcp
+    restart: unless-stopped
+    # Доступы к почте и настройки берутся из .env (скопируй .env.example -> .env).
+    env_file:
+      - .env
+    ports:
+      # хост:контейнер — на хосте слушаем только localhost.
+      # Наружу выставляй через reverse-proxy/VPN, а не 0.0.0.0.
+      - "127.0.0.1:8765:8765"
+    volumes:
+      # Черновики .eml и выгрузки остаются на хосте.
+      - ./output:/app/output

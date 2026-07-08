@@ -1,0 +1,7 @@
+config.ini
+.env
+output/
+__pycache__/
+*.pyc
+.DS_Store
+PROCESSING.md

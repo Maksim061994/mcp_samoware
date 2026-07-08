@@ -1,0 +1,6 @@
+# В образ попадают только fetch_mail.py, mcp_server.py, requirements.txt.
+# Всё остальное — исключаем (особенно config.ini с паролем и output/).
+*
+!fetch_mail.py
+!mcp_server.py
+!requirements.txt
