@@ -38,6 +38,7 @@ import email.message
 import email.utils
 import os
 import re
+import smtplib
 from datetime import datetime, timedelta, date, timezone
 
 from mcp.server.fastmcp import FastMCP
@@ -48,12 +49,63 @@ from fetch_mail import (
     connect,
     parse_message,
     OUTPUT_DIR,
+    CONFIG_PATH,
+    _truthy,
 )
 
 DRAFTS_DIR = os.path.join(OUTPUT_DIR, "drafts")
 
 # Доступы к почте читаем один раз при старте (упадём сразу, если их нет).
 CFG = load_config()
+
+
+def _load_smtp():
+    """SMTP-доступы для отправки: env > config.ini[smtp] > фолбэк на IMAP-доступы.
+
+    Нужны только для реальной отправки (reply_email/send_email с confirm=true).
+    Если ничего не задано — берём хост/логин/пароль от IMAP (часто совпадают),
+    порт по умолчанию 465 (SSL) или 587 (STARTTLS).
+    """
+    env = os.environ.get
+    smtp = {k: env(f"SMTP_{k.upper()}") for k in
+            ("host", "port", "user", "password", "ssl", "starttls", "from")}
+    if os.path.exists(CONFIG_PATH):
+        import configparser
+        p = configparser.ConfigParser()
+        p.read(CONFIG_PATH, encoding="utf-8")
+        if p.has_section("smtp"):
+            sec = p["smtp"]
+            for k in smtp:
+                smtp[k] = smtp[k] or sec.get(k)
+    smtp["host"] = smtp["host"] or CFG["host"]
+    smtp["user"] = smtp["user"] or CFG["user"]
+    smtp["password"] = smtp["password"] or CFG["password"]
+    smtp["ssl"] = _truthy(smtp["ssl"], True)
+    smtp["starttls"] = _truthy(smtp["starttls"], not smtp["ssl"])
+    smtp["port"] = int(smtp["port"]) if smtp["port"] else (465 if smtp["ssl"] else 587)
+    smtp["from"] = smtp["from"] or smtp["user"]
+    return smtp
+
+
+SMTP = _load_smtp()
+
+
+def _smtp_send(msg: email.message.EmailMessage):
+    """Отправляет письмо через SMTP. Бросает исключение при ошибке."""
+    if SMTP["ssl"]:
+        srv = smtplib.SMTP_SSL(SMTP["host"], SMTP["port"], timeout=30)
+    else:
+        srv = smtplib.SMTP(SMTP["host"], SMTP["port"], timeout=30)
+        if SMTP["starttls"]:
+            srv.starttls()
+    try:
+        srv.login(SMTP["user"], SMTP["password"])
+        srv.send_message(msg)
+    finally:
+        try:
+            srv.quit()
+        except Exception:
+            pass
 
 mcp = FastMCP(
     "mail",
@@ -229,7 +281,7 @@ def _find_by_message_id(message_id: str):
 
 
 # --------------------------------------------------------------------------- #
-# Tools: черновики (НЕ отправляют — только пишут .eml)
+# Tools: черновик по умолчанию; реальная отправка только при confirm=true
 # --------------------------------------------------------------------------- #
 def _slug(text: str, maxlen: int = 40) -> str:
     s = re.sub(r"[^\w\-. ]+", "", text, flags=re.UNICODE).strip().replace(" ", "_")
@@ -247,8 +299,8 @@ def _write_draft(msg: email.message.EmailMessage, label: str) -> str:
 
 
 @mcp.tool()
-def reply_email(message_id: str, body: str, cc: str = "") -> dict:
-    """Готовит ЧЕРНОВИК ответа на письмо (файл .eml). НЕ отправляет.
+def reply_email(message_id: str, body: str, cc: str = "", confirm: bool = False) -> dict:
+    """Отвечает на письмо. По умолчанию — ЧЕРНОВИК .eml; отправляет ТОЛЬКО при confirm=true.
 
     Автоматически подставляет получателя (= отправитель исходного письма),
     тему 'Re: …' и заголовки треда (In-Reply-To, References).
@@ -256,20 +308,20 @@ def reply_email(message_id: str, body: str, cc: str = "") -> dict:
     message_id: Message-ID исходного письма.
     body:       текст ответа (простой текст).
     cc:         адреса в копию через запятую (опционально).
-    Возвращает путь к .eml — его нужно открыть и отправить вручную.
+    confirm:    false (по умолч.) — только черновик, ничего не уходит;
+                true — РЕАЛЬНО отправить ответ через SMTP (необратимо!).
     """
     orig = _find_by_message_id(message_id)
     if orig is None:
         return {"created": False, "error": f"Исходное письмо не найдено: {message_id}"}
 
-    from_addr = CFG["user"]
     to_addr = email.utils.parseaddr(orig.get("from", ""))[1] or orig.get("from", "")
     subj = orig.get("subject", "") or ""
     if not subj.lower().startswith("re:"):
         subj = "Re: " + subj
 
     msg = email.message.EmailMessage()
-    msg["From"] = from_addr
+    msg["From"] = SMTP["from"]
     msg["To"] = to_addr
     if cc.strip():
         msg["Cc"] = cc.strip()
@@ -282,23 +334,31 @@ def reply_email(message_id: str, body: str, cc: str = "") -> dict:
         msg["References"] = (refs + " " + orig_mid).strip() if refs else orig_mid
     msg.set_content(body)
 
+    if confirm:
+        try:
+            _smtp_send(msg)
+        except Exception as e:
+            return {"sent": False, "error": f"SMTP-отправка не удалась: {type(e).__name__}: {e}"}
+        return {"sent": True, "to": to_addr, "subject": subj,
+                "note": "Ответ ОТПРАВЛЕН через SMTP."}
+
     path = _write_draft(msg, f"reply_{to_addr}_{subj}")
-    return {"created": True, "draft_path": path, "to": to_addr, "subject": subj,
-            "note": "Черновик .eml готов. Ничего НЕ отправлено — откройте и отправьте вручную."}
+    return {"created": True, "sent": False, "draft_path": path, "to": to_addr, "subject": subj,
+            "note": "Черновик .eml готов (не отправлен). Для реальной отправки вызови ещё раз с confirm=true."}
 
 
 @mcp.tool()
-def send_email(to: str, subject: str, body: str, cc: str = "") -> dict:
-    """Готовит ЧЕРНОВИК нового письма (файл .eml). НЕ отправляет.
+def send_email(to: str, subject: str, body: str, cc: str = "", confirm: bool = False) -> dict:
+    """Новое письмо. По умолчанию — ЧЕРНОВИК .eml; отправляет ТОЛЬКО при confirm=true.
 
     to:      адрес(а) получателя через запятую.
     subject: тема.
     body:    текст письма (простой текст).
     cc:      копия через запятую (опционально).
-    Возвращает путь к .eml — открыть и отправить вручную.
+    confirm: false (по умолч.) — только черновик; true — РЕАЛЬНО отправить (необратимо!).
     """
     msg = email.message.EmailMessage()
-    msg["From"] = CFG["user"]
+    msg["From"] = SMTP["from"]
     msg["To"] = to
     if cc.strip():
         msg["Cc"] = cc.strip()
@@ -306,9 +366,40 @@ def send_email(to: str, subject: str, body: str, cc: str = "") -> dict:
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg.set_content(body)
 
+    if confirm:
+        try:
+            _smtp_send(msg)
+        except Exception as e:
+            return {"sent": False, "error": f"SMTP-отправка не удалась: {type(e).__name__}: {e}"}
+        return {"sent": True, "to": to, "subject": subject, "note": "Письмо ОТПРАВЛЕНО через SMTP."}
+
     path = _write_draft(msg, f"new_{to}_{subject}")
-    return {"created": True, "draft_path": path, "to": to, "subject": subject,
-            "note": "Черновик .eml готов. Ничего НЕ отправлено — откройте и отправьте вручную."}
+    return {"created": True, "sent": False, "draft_path": path, "to": to, "subject": subject,
+            "note": "Черновик .eml готов (не отправлен). Для реальной отправки вызови ещё раз с confirm=true."}
+
+
+@mcp.tool()
+def mark_read(message_id: str) -> dict:
+    """Помечает письмо прочитанным (ставит флаг \\Seen) по его Message-ID."""
+    mid = (message_id or "").strip()
+    if not mid:
+        return {"marked": False, "error": "Пустой message_id"}
+    imap = connect(CFG)
+    try:
+        imap.select(CFG["folder"])  # writable (без readonly) — чтобы менять флаги
+        for needle in (mid, mid.strip("<>")):
+            status, data = imap.search(None, "HEADER", "Message-ID", needle)
+            if status == "OK" and data and data[0].split():
+                num = data[0].split()[-1]
+                imap.store(num, "+FLAGS", "\\Seen")
+                return {"marked": True, "message_id": mid}
+        return {"marked": False, "error": f"Письмо не найдено: {mid}"}
+    finally:
+        try:
+            imap.close()
+        except Exception:
+            pass
+        imap.logout()
 
 
 @mcp.tool()

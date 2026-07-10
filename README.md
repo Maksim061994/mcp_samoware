@@ -56,14 +56,15 @@ python3 fetch_mail.py --days 3         # за последние 3 дня
 | `list_emails(period)` | Письма за `hour` / `today` / `day` / `yesterday` / `week` (карточки без полного тела) |
 | `get_email(message_id)` | Полный текст одного письма |
 | `search_emails(query, days)` | Поиск по отправителю / теме / телу |
-| `reply_email(message_id, body, cc)` | **Черновик** ответа `.eml` (тема `Re:`, заголовки треда) |
-| `send_email(to, subject, body, cc)` | **Черновик** нового письма `.eml` |
+| `reply_email(message_id, body, cc, confirm)` | Ответ: черновик `.eml`, а при `confirm=true` — **реальная отправка** по SMTP |
+| `send_email(to, subject, body, cc, confirm)` | Новое письмо: черновик, а при `confirm=true` — **реальная отправка** |
+| `mark_read(message_id)` | Пометить письмо прочитанным (флаг `\Seen`) |
 | `list_drafts()` | Список готовых черновиков |
 
-⚠️ **Сервер ничего не отправляет.** `reply_email`/`send_email` только создают файл
-`.eml` в `output/drafts/` — письмо отправляет человек вручную. Это согласуется с
-правилом «черновики НЕ отправлять» из `PROCESSING.md`. Ящик открывается readonly —
-письма не помечаются прочитанными.
+⚠️ **Отправка по умолчанию выключена.** `reply_email`/`send_email` без `confirm`
+только создают `.eml` в `output/drafts/`. Реальная отправка происходит **лишь при
+`confirm=true`** и требует настроенного SMTP (см. `.env.example`). Чтение писем —
+readonly; состояние ящика меняет только `mark_read`.
 
 ### Запуск на сервере
 
