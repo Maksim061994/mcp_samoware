@@ -56,6 +56,8 @@ python3 fetch_mail.py --days 3         # за последние 3 дня
 | `list_emails(period)` | Письма за `hour` / `today` / `day` / `yesterday` / `week` (карточки без полного тела) |
 | `get_email(message_id)` | Полный текст одного письма |
 | `search_emails(query, days)` | Поиск по отправителю / теме / телу |
+| `list_sent(days, limit)` | Твои **отправленные** письма с текстом — чтобы изучить твой стиль |
+| `list_folders()` | Список папок ящика (узнать имя «Отправленных» для `SENT_FOLDER`) |
 | `reply_email(message_id, body, cc, confirm)` | Ответ: черновик `.eml`, а при `confirm=true` — **реальная отправка** по SMTP |
 | `send_email(to, subject, body, cc, confirm)` | Новое письмо: черновик, а при `confirm=true` — **реальная отправка** |
 | `mark_read(message_id)` | Пометить письмо прочитанным (флаг `\Seen`) |

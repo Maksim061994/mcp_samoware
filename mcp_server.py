@@ -89,6 +89,9 @@ def _load_smtp():
 
 SMTP = _load_smtp()
 
+# Папка «Отправленные». Если пусто — определяем автоматически (см. _detect_sent_folder).
+SENT_FOLDER = os.environ.get("SENT_FOLDER")
+
 
 def _smtp_send(msg: email.message.EmailMessage):
     """Отправляет письмо через SMTP. Бросает исключение при ошибке."""
@@ -278,6 +281,116 @@ def _find_by_message_id(message_id: str):
         except Exception:
             pass
         imap.logout()
+
+
+# --------------------------------------------------------------------------- #
+# Папки и отправленные письма
+# --------------------------------------------------------------------------- #
+def _all_folders() -> list[str]:
+    """Список папок ящика (сырые IMAP-имена, как их принимает select)."""
+    imap = connect(CFG)
+    try:
+        status, data = imap.list()
+        names = []
+        if status == "OK":
+            for raw in data or []:
+                s = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                m = re.findall(r'"((?:[^"\\]|\\.)*)"', s)
+                names.append(m[-1] if m else s.split()[-1])
+        return names
+    finally:
+        imap.logout()
+
+
+def _detect_sent_folder() -> str | None:
+    """Определяет папку «Отправленные»: сначала по спец-флагу \\Sent, затем по имени."""
+    imap = connect(CFG)
+    try:
+        status, data = imap.list()
+        fallback = None
+        if status == "OK":
+            for raw in data or []:
+                s = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                low = s.lower()
+                m = re.findall(r'"((?:[^"\\]|\\.)*)"', s)
+                name = m[-1] if m else s.split()[-1]
+                if "\\sent" in low:
+                    return name
+                if fallback is None and any(k in low for k in ("sent", "отправ", "outbox")):
+                    fallback = name
+        return fallback
+    finally:
+        imap.logout()
+
+
+def _fetch_folder(folder: str, since_dt: date, before_dt: date):
+    """Забирает письма из произвольной папки [since; before). None — папку не открыть."""
+    imap = connect(CFG)
+    try:
+        status, _ = imap.select(folder, readonly=True)
+        if status != "OK":
+            return None
+        since = since_dt.strftime("%d-%b-%Y")
+        before = before_dt.strftime("%d-%b-%Y")
+        status, data = imap.search(None, f'(SINCE "{since}" BEFORE "{before}")')
+        if status != "OK":
+            return []
+        out = []
+        for num in data[0].split():
+            status, msg_data = imap.fetch(num, "(RFC822)")
+            if status != "OK" or not msg_data or not msg_data[0]:
+                continue
+            import email as _email
+            out.append(parse_message(_email.message_from_bytes(msg_data[0][1])))
+        return out
+    finally:
+        try:
+            imap.close()
+        except Exception:
+            pass
+        imap.logout()
+
+
+@mcp.tool()
+def list_folders() -> dict:
+    """Список всех папок ящика. Нужен, чтобы узнать точное имя «Отправленных» для SENT_FOLDER."""
+    folders = _all_folders()
+    return {"count": len(folders), "folders": folders,
+            "detected_sent": SENT_FOLDER or _detect_sent_folder()}
+
+
+@mcp.tool()
+def list_sent(days: int = 30, limit: int = 20) -> dict:
+    """Твои ОТПРАВЛЕННЫЕ письма за последние `days` дней — с текстом, чтобы изучить твой стиль.
+
+    Папка «Отправленные» берётся из SENT_FOLDER или определяется автоматически.
+    Если не нашлась — вызови list_folders и задай env SENT_FOLDER точным именем.
+
+    days:  глубина в днях (по умолчанию 30).
+    limit: сколько последних писем вернуть (свежие сверху).
+    """
+    folder = SENT_FOLDER or _detect_sent_folder()
+    if not folder:
+        return {"error": "Не удалось определить папку «Отправленные». "
+                         "Вызови list_folders и задай env SENT_FOLDER.",
+                "folders": _all_folders()}
+    today = date.today()
+    msgs = _fetch_folder(folder, today - timedelta(days=days - 1), today + timedelta(days=1))
+    if msgs is None:
+        return {"error": f"Папку не удалось открыть: {folder}. Проверь имя (list_folders).",
+                "folders": _all_folders()}
+    msgs.sort(key=lambda m: m.get("date_iso", ""), reverse=True)
+    total = len(msgs)
+    out = []
+    for m in msgs[:limit]:
+        body = m.get("body", "") or ""
+        out.append({
+            "date": m.get("date", ""),
+            "to": m.get("to", ""),
+            "subject": m.get("subject", ""),
+            "body": body[:2000] + ("…" if len(body) > 2000 else ""),
+        })
+    return {"folder": folder, "count": total, "returned": len(out), "sent": out}
 
 
 # --------------------------------------------------------------------------- #
